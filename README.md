@@ -1,7 +1,7 @@
 # Collaborators
 
-| Name                    | ID       | Role | Duty |
-|-------------------------|----------|------|------|
-| Sayed Takey Tajwar Arko | 23201174 |      |      |
-| Rezwana Anjum           | 22101388 |      |      |
-| Farzad Aryan Rahman     | 23101358 |      |      |
+| Name                    | ID       | Role                      |
+|-------------------------|----------|---------------------------|
+| Sayed Takey Tajwar Arko | 23201174 | Smart Contract Engineer   |
+| Rezwana Anjum           | 22101388 | Frontend & IPFS Developer |
+| Farzad Aryan Rahman     | 23101358 | Web3 & Event Integrator   |
