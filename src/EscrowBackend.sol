@@ -103,6 +103,7 @@ struct Booking {
     uint256 pickupDeadline;
     uint256 returnDeadline;
     BookingStatus status;
+    string ipfsReturnCID;
 }
 
 uint256 public nextBookingId;
@@ -140,14 +141,46 @@ function bookEquipment(
 
     bookingId = nextBookingId++;
     bookings[bookingId] = Booking({
-        listingId: listingId,
-        borrower: msg.sender,
-        pickupDeadline: pickupDeadline,
-        returnDeadline: returnDeadline,
-        status: BookingStatus.Booked
-    });
+    listingId: listingId,
+    borrower: msg.sender,
+    pickupDeadline: pickupDeadline,
+    returnDeadline: returnDeadline,
+    status: BookingStatus.Booked,
+    ipfsReturnCID: ""
+});
 
     emit EquipmentBooked(bookingId, listingId, msg.sender, pickupDeadline, returnDeadline);
 }
+
+error NotBorrower();
+error InvalidBookingStatus();
+error PickupWindowClosed();
+
+event PickupConfirmed(uint256 indexed bookingId);
+
+function confirmPickup(uint256 bookingId) external {
+    Booking storage booking = bookings[bookingId];
+    if (booking.borrower != msg.sender) revert NotBorrower();
+    if (booking.status != BookingStatus.Booked) revert InvalidBookingStatus();
+    if (block.timestamp >= booking.pickupDeadline) revert PickupWindowClosed();
+
+    booking.status = BookingStatus.InUse;
+
+    emit PickupConfirmed(bookingId);
+}
+
+event ReturnReported(uint256 indexed bookingId, string ipfsReturnCID);
+
+function reportReturn(uint256 bookingId, string calldata ipfsReturnCID) external {
+    Booking storage booking = bookings[bookingId];
+    if (booking.borrower != msg.sender) revert NotBorrower();
+    if (booking.status != BookingStatus.InUse) revert InvalidBookingStatus();
+
+    booking.ipfsReturnCID = ipfsReturnCID;
+    booking.status = BookingStatus.ReturnReported;
+
+    emit ReturnReported(bookingId, ipfsReturnCID);
+}
+
 
 }
