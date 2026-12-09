@@ -86,4 +86,68 @@ function createListing(
     emit ListingCreated(listingId, msg.sender, rentalFee, deposit, ipfsDetailsCID);
 }
 
+enum BookingStatus {
+    Booked,
+    InUse,
+    ReturnReported,
+    Disputed,
+    Released,
+    Cancelled,
+    Expired,
+    Resolved
+}
+
+struct Booking {
+    uint256 listingId;
+    address borrower;
+    uint256 pickupDeadline;
+    uint256 returnDeadline;
+    BookingStatus status;
+}
+
+uint256 public nextBookingId;
+mapping(uint256 => Booking) public bookings;
+
+event EquipmentBooked(
+    uint256 indexed bookingId,
+    uint256 indexed listingId,
+    address indexed borrower,
+    uint256 pickupDeadline,
+    uint256 returnDeadline
+);
+
+error ListingNotAvailable();
+error OwnerCannotBook();
+error InvalidPickupDeadline();
+error InvalidReturnDeadline();
+error IncorrectPayment();
+
+function bookEquipment(
+    uint256 listingId,
+    uint256 pickupDeadline,
+    uint256 returnDeadline
+) external payable returns (uint256 bookingId) {
+    if (!users[msg.sender].registered) revert NotRegistered();
+
+    Listing storage listing = listings[listingId];
+    if (listing.status != ListingStatus.Available) revert ListingNotAvailable();
+    if (listing.owner == msg.sender) revert OwnerCannotBook();
+    if (pickupDeadline <= block.timestamp) revert InvalidPickupDeadline();
+    if (returnDeadline <= pickupDeadline) revert InvalidReturnDeadline();
+    if (msg.value != listing.rentalFee + listing.deposit) revert IncorrectPayment();
+
+    listing.status = ListingStatus.Booked;
+
+    bookingId = nextBookingId++;
+    bookings[bookingId] = Booking({
+        listingId: listingId,
+        borrower: msg.sender,
+        pickupDeadline: pickupDeadline,
+        returnDeadline: returnDeadline,
+        status: BookingStatus.Booked
+    });
+
+    emit EquipmentBooked(bookingId, listingId, msg.sender, pickupDeadline, returnDeadline);
+}
+
 }
