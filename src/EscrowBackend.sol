@@ -3,6 +3,9 @@ pragma solidity ^0.8.20;
 
 contract EscrowBackend {
 
+uint256 public constant PLATFORM_FEE_BPS = 200; // i.e. 0.02
+uint256 public constant BPS_DENOMINATOR = 10_000;
+
 enum ListingStatus {
     Available,
     Booked,
@@ -21,6 +24,28 @@ struct User {
     string name;
     string ipfsAvatarCID;
 }
+
+mapping(address => uint256) public withdrawableBalances;
+
+event BookingCancelled(uint256 indexed bookingId);
+event BookingExpired(uint256 indexed bookingId, address indexed by);
+event ReturnApproved(uint256 indexed bookingId);
+event DisputeOpened(uint256 indexed bookingId, address indexed opener, string ipfsEvidenceCID);
+event DisputeResolved(uint256 indexed bookingId, uint256 ownerDepositAward);
+event FundsWithdrawn(address indexed user, uint256 amount);
+
+error NotOwner();
+error NotCoordinator();
+error InvalidStatus();
+error NotDisputeParty();
+error PickupDeadlinePassed();
+error PickupDeadlineNotPassed();
+error DisputeWindowNotOpen();
+error AwardExceedsDeposit();
+error NonReturnAwardMustBeFullDeposit();
+error NothingToClaim();
+error TransferFailed();
+
 
 mapping(address => User) public users;
 
@@ -90,21 +115,29 @@ enum BookingStatus {
     Booked,
     InUse,
     ReturnReported,
-    Disputed,
     Released,
     Cancelled,
     Expired,
+    Disputed,
+    NonReturnDisputed,
     Resolved
 }
 
 struct Booking {
     uint256 listingId;
     address borrower;
+    address owner;
+    uint256 rentalFee;
+    uint256 deposit;
     uint256 pickupDeadline;
     uint256 returnDeadline;
+    uint256 paidAmount;
     BookingStatus status;
     string ipfsReturnCID;
+    string ipfsEvidenceCID;
+    uint256 ownerDepositAward;
 }
+
 
 uint256 public nextBookingId;
 mapping(uint256 => Booking) public bookings;
@@ -130,28 +163,32 @@ function bookEquipment(
 ) external payable returns (uint256 bookingId) {
     if (!users[msg.sender].registered) revert NotRegistered();
 
-    Listing storage listing = listings[listingId];
-    if (listing.status != ListingStatus.Available) revert ListingNotAvailable();
-    if (listing.owner == msg.sender) revert OwnerCannotBook();
-    if (pickupDeadline <= block.timestamp) revert InvalidPickupDeadline();
-    if (returnDeadline <= pickupDeadline) revert InvalidReturnDeadline();
-    if (msg.value != listing.rentalFee + listing.deposit) revert IncorrectPayment();
-
-    listing.status = ListingStatus.Booked;
+    Listing storage l = listings[listingId];
+    require(msg.sender != l.owner, "Owner cannot book own listing");
+    require(l.status == ListingStatus.Available, "Listing not available");
+    require(pickupDeadline > block.timestamp, "Pickup deadline must be in the future");
+    require(returnDeadline > pickupDeadline, "Return deadline must be after pickup");
+    require(msg.value == l.rentalFee + l.deposit, "Incorrect payment");
 
     bookingId = nextBookingId++;
     bookings[bookingId] = Booking({
-    listingId: listingId,
-    borrower: msg.sender,
-    pickupDeadline: pickupDeadline,
-    returnDeadline: returnDeadline,
-    status: BookingStatus.Booked,
-    ipfsReturnCID: ""
-});
-
+        listingId: listingId,
+        borrower: msg.sender,
+        owner: l.owner,
+        rentalFee: l.rentalFee,
+        deposit: l.deposit,
+        pickupDeadline: pickupDeadline,
+        returnDeadline: returnDeadline,
+        paidAmount: msg.value,
+        status: BookingStatus.Booked,
+        ipfsReturnCID: "",
+        ipfsEvidenceCID: "",
+        ownerDepositAward: 0
+    });
     emit EquipmentBooked(bookingId, listingId, msg.sender, pickupDeadline, returnDeadline);
-}
+    l.status = ListingStatus.Unavailable;
 
+}
 error NotBorrower();
 error InvalidBookingStatus();
 error PickupWindowClosed();
@@ -180,6 +217,96 @@ function reportReturn(uint256 bookingId, string calldata ipfsReturnCID) external
     booking.status = BookingStatus.ReturnReported;
 
     emit ReturnReported(bookingId, ipfsReturnCID);
+}
+
+function cancelBooking(uint256 bookingId) external {
+    Booking storage b = bookings[bookingId];
+    if (msg.sender != b.borrower) revert NotBorrower();
+    if (b.status != BookingStatus.Booked) revert InvalidStatus();
+    if (block.timestamp >= b.pickupDeadline) revert PickupDeadlinePassed();
+
+    b.status = BookingStatus.Cancelled;
+    listings[b.listingId].status = ListingStatus.Available;
+    withdrawableBalances[b.borrower] += b.rentalFee + b.deposit;
+    emit BookingCancelled(bookingId);
+}
+
+function expireBooking(uint256 bookingId) external {
+    Booking storage b = bookings[bookingId];
+    if (msg.sender != b.borrower && msg.sender != b.owner) revert NotDisputeParty();
+    if (b.status != BookingStatus.Booked) revert InvalidStatus();
+    if (block.timestamp < b.pickupDeadline) revert PickupDeadlineNotPassed();
+
+    b.status = BookingStatus.Expired;
+    listings[b.listingId].status = ListingStatus.Available;
+    withdrawableBalances[b.borrower] += b.rentalFee + b.deposit;
+    emit BookingExpired(bookingId, msg.sender);
+}
+
+function approveReturn(uint256 bookingId) external {
+    Booking storage b = bookings[bookingId];
+    if (msg.sender != b.owner) revert NotOwner();
+    if (b.status != BookingStatus.ReturnReported) revert InvalidStatus();
+
+    uint256 platformFee = (b.rentalFee * PLATFORM_FEE_BPS) / 10_000;
+    withdrawableBalances[coordinator] += platformFee;
+    withdrawableBalances[b.owner] += b.rentalFee - platformFee;
+    withdrawableBalances[b.borrower] += b.deposit;
+
+    b.status = BookingStatus.Released;
+    listings[b.listingId].status = ListingStatus.Available;
+    emit ReturnApproved(bookingId);
+}
+
+function openDispute(uint256 bookingId, string calldata ipfsEvidenceCID) external {
+    Booking storage b = bookings[bookingId];
+
+    if (b.status == BookingStatus.ReturnReported) {
+        // Post-return dispute: either party
+        if (msg.sender != b.owner && msg.sender != b.borrower) revert NotDisputeParty();
+        b.status = BookingStatus.Disputed;
+    } else if (b.status == BookingStatus.InUse) {
+        // Non-return dispute: owner only, after the return deadline
+        if (msg.sender != b.owner) revert NotOwner();
+        if (block.timestamp <= b.returnDeadline) revert DisputeWindowNotOpen();
+        b.status = BookingStatus.NonReturnDisputed;
+    } else {
+        revert InvalidStatus();
+    }
+
+    b.status = BookingStatus.Disputed;
+    b.ipfsEvidenceCID = ipfsEvidenceCID;
+    emit DisputeOpened(bookingId, msg.sender, ipfsEvidenceCID);
+}
+
+function resolveDispute(uint256 bookingId, uint256 ownerDepositAward) external {
+    if (msg.sender != coordinator) revert NotCoordinator();
+    Booking storage b = bookings[bookingId];
+    bool isNonReturn = b.status == BookingStatus.NonReturnDisputed;
+    if (b.status != BookingStatus.Disputed) revert InvalidStatus();
+    if (ownerDepositAward > b.deposit) revert AwardExceedsDeposit();
+    if (isNonReturn && ownerDepositAward != b.deposit) revert NonReturnAwardMustBeFullDeposit();
+
+    uint256 platformFee = (b.rentalFee * PLATFORM_FEE_BPS) / 10_000;
+    withdrawableBalances[coordinator] += platformFee;
+    withdrawableBalances[b.owner] += (b.rentalFee - platformFee) + ownerDepositAward;
+    withdrawableBalances[b.borrower] += b.deposit - ownerDepositAward;
+
+    b.status = BookingStatus.Resolved;
+    // Non-return: listing retired (per the decisions list). Post-return: back to Available.
+    listings[b.listingId].status = isNonReturn ? ListingStatus.Retired : ListingStatus.Available;
+    emit DisputeResolved(bookingId, ownerDepositAward);
+}
+
+function claimFunds() external {
+    uint256 amount = withdrawableBalances[msg.sender];
+    if (amount == 0) revert NothingToClaim();
+
+    // Zero the balance before sending ETH (checks-effects-interactions)
+    withdrawableBalances[msg.sender] = 0;
+    (bool ok, ) = payable(msg.sender).call{value: amount}("");
+    if (!ok) revert TransferFailed();
+    emit FundsWithdrawn(msg.sender, amount);
 }
 
 
